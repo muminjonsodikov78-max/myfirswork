@@ -215,28 +215,48 @@ def main():
                 points = [screen_point(lm) for lm in hand]
                 wrist = points[0]
 
-                # Select whichever pose wrist is closest to the detected hand.
+                # Use the pose model ONLY to find the elbow.
+                # The forearm must end at hand landmark 0 (the real detected wrist),
+                # not at the pose model's approximate wrist point.
                 if pose_result.pose_landmarks:
                     pose = pose_result.pose_landmarks[0]
                     candidates = [
-                        (pose[13], pose[15]),  # left elbow -> left wrist
-                        (pose[14], pose[16])   # right elbow -> right wrist
+                        (pose[13], pose[15]),  # left elbow, left pose wrist
+                        (pose[14], pose[16])   # right elbow, right pose wrist
                     ]
-                    best = None
-                    best_distance = float("inf")
-                    for elbow_lm, wrist_lm in candidates:
-                        if min(getattr(elbow_lm, "visibility", 1.0),
-                               getattr(wrist_lm, "visibility", 1.0)) < 0.25:
-                            continue
-                        elbow_pt = screen_point(elbow_lm)
-                        wrist_pt = screen_point(wrist_lm)
-                        distance = (wrist_pt[0] - wrist[0]) ** 2 + (wrist_pt[1] - wrist[1]) ** 2
-                        if distance < best_distance:
-                            best_distance = distance
-                            best = (elbow_pt, wrist_pt)
+                    best_elbow = None
+                    best_score = float("inf")
 
-                    if best is not None and best_distance < (W * 0.22) ** 2:
-                        draw_wire_forearm(glow, core, best[0], best[1])
+                    for elbow_lm, pose_wrist_lm in candidates:
+                        elbow_visibility = getattr(elbow_lm, "visibility", 1.0)
+                        if elbow_visibility < 0.25:
+                            continue
+
+                        elbow_pt = screen_point(elbow_lm)
+                        dx = wrist[0] - elbow_pt[0]
+                        dy = wrist[1] - elbow_pt[1]
+                        arm_length = math.hypot(dx, dy)
+
+                        # Reject implausibly short or long elbow-to-hand connections.
+                        if arm_length < 35 or arm_length > W * 0.65:
+                            continue
+
+                        pose_wrist_visibility = getattr(pose_wrist_lm, "visibility", 0.0)
+                        if pose_wrist_visibility >= 0.25:
+                            pose_wrist_pt = screen_point(pose_wrist_lm)
+                            score = ((pose_wrist_pt[0] - wrist[0]) ** 2 +
+                                     (pose_wrist_pt[1] - wrist[1]) ** 2)
+                        else:
+                            # If the pose wrist is uncertain, still use the visible elbow
+                            # and connect it directly to the hand model's wrist.
+                            score = arm_length ** 2
+
+                        if score < best_score:
+                            best_score = score
+                            best_elbow = elbow_pt
+
+                    if best_elbow is not None:
+                        draw_wire_forearm(glow, core, best_elbow, wrist)
 
                 draw_wire_hand(glow, core, points)
 
