@@ -5,15 +5,18 @@ import urllib.request
 import os
 import time
 import math
+from pathlib import Path
 
 # HandProject: glowing wireframe hand + forearm for projector
 W, H = 1280, 720
 OFFSET_Y = 100
 SCALE = 1.15
 
-HAND_MODEL = "hand_landmarker.task"
+# Keep model files beside this script, regardless of the PowerShell working directory.
+PROJECT_DIR = Path(__file__).resolve().parent
+HAND_MODEL = PROJECT_DIR / "hand_landmarker.task"
 HAND_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-POSE_MODEL = "pose_landmarker_lite.task"
+POSE_MODEL = PROJECT_DIR / "pose_landmarker_lite.task"
 POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 
 HAND_CONNECTIONS = [
@@ -26,10 +29,36 @@ HAND_CONNECTIONS = [
 ]
 
 def ensure_model(filename, url):
-    if not os.path.exists(filename):
-        print(f"Downloading {filename} ...")
-        urllib.request.urlretrieve(url, filename)
-        print(f"{filename} downloaded.")
+    filename = Path(filename)
+    # Re-download missing or suspiciously small/partial model files.
+    if filename.exists() and filename.stat().st_size > 100_000:
+        return
+
+    if filename.exists():
+        filename.unlink()
+
+    print(f"Downloading {filename.name} ...")
+    temporary_file = filename.with_suffix(filename.suffix + ".download")
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "HandProject/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            with open(temporary_file, "wb") as output_file:
+                output_file.write(response.read())
+
+        if temporary_file.stat().st_size <= 100_000:
+            raise RuntimeError(f"Downloaded model is too small: {filename.name}")
+
+        temporary_file.replace(filename)
+        print(f"{filename.name} downloaded successfully.")
+    except Exception as exc:
+        if temporary_file.exists():
+            temporary_file.unlink()
+        raise RuntimeError(
+            f"Could not download {filename.name}. Check internet connection "
+            f"and try again. Details: {exc}"
+        ) from exc
 
 def screen_point(lm):
     x = int((0.5 + (lm.x - 0.5) * SCALE) * W)
@@ -177,11 +206,21 @@ def main():
         min_tracking_confidence=0.45
     )
 
+    # Try common Windows camera backends in order.
     camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
     if not camera.isOpened():
-        camera = cv2.VideoCapture(0)
+        camera.release()
+        camera = cv2.VideoCapture(0, cv2.CAP_MSMF)
     if not camera.isOpened():
-        raise RuntimeError("Webcam not found. Close apps using the camera and try again.")
+        camera.release()
+        camera = cv2.VideoCapture(0)
+
+    if not camera.isOpened():
+        camera.release()
+        raise RuntimeError(
+            "Webcam could not be opened. Close Camera/Zoom/Teams/browser tabs "
+            "that may be using it, then run the program again."
+        )
 
     cv2.namedWindow("HAND PROJECTOR", cv2.WINDOW_NORMAL)
     cv2.resizeWindow("HAND PROJECTOR", W, H)
