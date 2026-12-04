@@ -5,15 +5,15 @@ import urllib.request
 import os
 import time
 
-# HandProject: webcam hand tracking -> green neon projection
+# HandProject: webcam hand tracking -> neon finger trail
 W, H = 1280, 720
 OFFSET_Y = 150
 SCALE = 1.15
 MODEL_FILE = "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 
-TRAIL_SECONDS = 5.0
-TRAIL_MAX_POINTS = 400
+TRAIL_SECONDS = 6.0
+TRAIL_MAX_POINTS = 500
 
 CONNECTIONS = [
     (0,1),(1,2),(2,3),(3,4),
@@ -55,8 +55,8 @@ def main():
 
     cv2.namedWindow("HAND PROJECTOR", cv2.WINDOW_NORMAL)
     cv2.resizeWindow("HAND PROJECTOR", W, H)
-    print("Started. F = fullscreen, ESC = exit")
-    print("Point with your index finger to draw a neon trail.")
+    print("Started. F = fullscreen, C = clear trail, ESC = exit")
+    print("Move your hand: the index fingertip will leave a neon trail.")
 
     trail = []
     start = time.monotonic()
@@ -85,51 +85,57 @@ def main():
                     y = int(lm.y * H - OFFSET_Y)
                     points.append((max(0, min(W-1, x)), max(0, min(H-1, y))))
 
-                # Draw only while the index finger is extended.
-                index_is_up = points[8][1] < points[6][1]
-                if index_is_up:
-                    trail.append((points[8][0], points[8][1], now))
+                # Always track landmark 8; do not depend on finger-pose detection.
+                tip_x, tip_y = points[8]
+                if not trail or trail[-1] is None:
+                    trail.append((tip_x, tip_y, now))
                 else:
-                    # A break prevents connecting separate drawing strokes.
-                    if trail and trail[-1] is not None:
-                        trail.append(None)
+                    last_x, last_y, _ = trail[-1]
+                    if (tip_x - last_x) ** 2 + (tip_y - last_y) ** 2 >= 4:
+                        trail.append((tip_x, tip_y, now))
 
-                glow = np.zeros_like(output)
+                hand_glow = np.zeros_like(output)
                 for a, b in CONNECTIONS:
-                    cv2.line(glow, points[a], points[b], (0, 255, 60), 13, cv2.LINE_AA)
-                glow = cv2.GaussianBlur(glow, (0, 0), 10)
-                output = cv2.addWeighted(output, 1.0, glow, 0.9, 0)
+                    cv2.line(hand_glow, points[a], points[b], (0, 255, 60), 13, cv2.LINE_AA)
+                hand_glow = cv2.GaussianBlur(hand_glow, (0, 0), 10)
+                output = cv2.addWeighted(output, 1.0, hand_glow, 0.9, 0)
 
                 for a, b in CONNECTIONS:
                     cv2.line(output, points[a], points[b], (0, 255, 60), 3, cv2.LINE_AA)
                 for x, y in points:
                     cv2.circle(output, (x, y), 5, (120, 255, 150), -1, cv2.LINE_AA)
             else:
+                # Break the line so it does not connect across missing-hand frames.
                 if trail and trail[-1] is not None:
                     trail.append(None)
 
-            # Keep recent trail points only.
             trail = [p for p in trail if p is None or now - p[2] <= TRAIL_SECONDS]
             if len(trail) > TRAIL_MAX_POINTS:
                 trail = trail[-TRAIL_MAX_POINTS:]
 
-            # Render a fading neon trail on a separate layer.
             trail_glow = np.zeros_like(output)
             trail_core = np.zeros_like(output)
             previous = None
+
             for item in trail:
                 if item is None:
                     previous = None
                     continue
+
                 x, y, point_time = item
+                age = now - point_time
+                fade = max(0.0, 1.0 - age / TRAIL_SECONDS)
+
                 if previous is not None:
-                    px, py, previous_time = previous
-                    age = now - point_time
-                    fade = max(0.12, 1.0 - age / TRAIL_SECONDS)
-                    glow_color = (0, int(150 * fade), int(255 * fade))
-                    core_color = (int(100 * fade), int(255 * fade), int(180 * fade))
-                    cv2.line(trail_glow, (px, py), (x, y), glow_color, 18, cv2.LINE_AA)
-                    cv2.line(trail_core, (px, py), (x, y), core_color, 4, cv2.LINE_AA)
+                    px, py, _ = previous
+                    glow_color = (int(255 * fade), int(90 * fade), int(20 * fade))
+                    core_color = (int(255 * fade), int(230 * fade), int(180 * fade))
+                    cv2.line(trail_glow, (px, py), (x, y), glow_color, 22, cv2.LINE_AA)
+                    cv2.line(trail_core, (px, py), (x, y), core_color, 5, cv2.LINE_AA)
+
+                # A bright dot makes the fingertip visible even when it is still.
+                cv2.circle(trail_glow, (x, y), 12, (255, 100, 20), -1, cv2.LINE_AA)
+                cv2.circle(trail_core, (x, y), 4, (255, 255, 220), -1, cv2.LINE_AA)
                 previous = item
 
             trail_glow = cv2.GaussianBlur(trail_glow, (0, 0), 12)
