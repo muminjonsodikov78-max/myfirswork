@@ -7,10 +7,13 @@ import time
 
 # HandProject: webcam hand tracking -> green neon projection
 W, H = 1280, 720
-OFFSET_Y = 150       # increase to move the projected hand higher
-SCALE = 1.15         # size of the projected hand
+OFFSET_Y = 150
+SCALE = 1.15
 MODEL_FILE = "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+
+TRAIL_SECONDS = 5.0
+TRAIL_MAX_POINTS = 400
 
 CONNECTIONS = [
     (0,1),(1,2),(2,3),(3,4),
@@ -53,8 +56,11 @@ def main():
     cv2.namedWindow("HAND PROJECTOR", cv2.WINDOW_NORMAL)
     cv2.resizeWindow("HAND PROJECTOR", W, H)
     print("Started. F = fullscreen, ESC = exit")
+    print("Point with your index finger to draw a neon trail.")
 
+    trail = []
     start = time.monotonic()
+
     with HandLandmarker.create_from_options(options) as landmarker:
         while True:
             ok, frame = camera.read()
@@ -62,10 +68,11 @@ def main():
                 print("Could not read webcam.")
                 break
 
+            now = time.monotonic()
             frame = cv2.flip(frame, 1)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            timestamp_ms = int((time.monotonic() - start) * 1000)
+            timestamp_ms = int((now - start) * 1000)
             result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
             output = np.zeros((H, W, 3), dtype=np.uint8)
@@ -78,6 +85,15 @@ def main():
                     y = int(lm.y * H - OFFSET_Y)
                     points.append((max(0, min(W-1, x)), max(0, min(H-1, y))))
 
+                # Draw only while the index finger is extended.
+                index_is_up = points[8][1] < points[6][1]
+                if index_is_up:
+                    trail.append((points[8][0], points[8][1], now))
+                else:
+                    # A break prevents connecting separate drawing strokes.
+                    if trail and trail[-1] is not None:
+                        trail.append(None)
+
                 glow = np.zeros_like(output)
                 for a, b in CONNECTIONS:
                     cv2.line(glow, points[a], points[b], (0, 255, 60), 13, cv2.LINE_AA)
@@ -88,6 +104,37 @@ def main():
                     cv2.line(output, points[a], points[b], (0, 255, 60), 3, cv2.LINE_AA)
                 for x, y in points:
                     cv2.circle(output, (x, y), 5, (120, 255, 150), -1, cv2.LINE_AA)
+            else:
+                if trail and trail[-1] is not None:
+                    trail.append(None)
+
+            # Keep recent trail points only.
+            trail = [p for p in trail if p is None or now - p[2] <= TRAIL_SECONDS]
+            if len(trail) > TRAIL_MAX_POINTS:
+                trail = trail[-TRAIL_MAX_POINTS:]
+
+            # Render a fading neon trail on a separate layer.
+            trail_glow = np.zeros_like(output)
+            trail_core = np.zeros_like(output)
+            previous = None
+            for item in trail:
+                if item is None:
+                    previous = None
+                    continue
+                x, y, point_time = item
+                if previous is not None:
+                    px, py, previous_time = previous
+                    age = now - point_time
+                    fade = max(0.12, 1.0 - age / TRAIL_SECONDS)
+                    glow_color = (0, int(150 * fade), int(255 * fade))
+                    core_color = (int(100 * fade), int(255 * fade), int(180 * fade))
+                    cv2.line(trail_glow, (px, py), (x, y), glow_color, 18, cv2.LINE_AA)
+                    cv2.line(trail_core, (px, py), (x, y), core_color, 4, cv2.LINE_AA)
+                previous = item
+
+            trail_glow = cv2.GaussianBlur(trail_glow, (0, 0), 12)
+            output = cv2.addWeighted(output, 1.0, trail_glow, 1.0, 0)
+            output = cv2.addWeighted(output, 1.0, trail_core, 1.0, 0)
 
             cv2.imshow("HAND PROJECTOR", output)
             key = cv2.waitKey(1) & 0xFF
@@ -97,6 +144,8 @@ def main():
                 current = cv2.getWindowProperty("HAND PROJECTOR", cv2.WND_PROP_FULLSCREEN)
                 mode = cv2.WINDOW_NORMAL if current == cv2.WINDOW_FULLSCREEN else cv2.WINDOW_FULLSCREEN
                 cv2.setWindowProperty("HAND PROJECTOR", cv2.WND_PROP_FULLSCREEN, mode)
+            elif key in (ord("c"), ord("C")):
+                trail.clear()
 
     camera.release()
     cv2.destroyAllWindows()
