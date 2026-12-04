@@ -4,18 +4,19 @@ import numpy as np
 import urllib.request
 import os
 import time
+import math
 
-# HandProject: webcam hand tracking -> neon finger trail
+# HandProject: glowing wireframe hand + forearm for projector
 W, H = 1280, 720
-OFFSET_Y = 150
+OFFSET_Y = 100
 SCALE = 1.15
-MODEL_FILE = "hand_landmarker.task"
-MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 
-TRAIL_SECONDS = 6.0
-TRAIL_MAX_POINTS = 500
+HAND_MODEL = "hand_landmarker.task"
+HAND_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+POSE_MODEL = "pose_landmarker_lite.task"
+POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 
-CONNECTIONS = [
+HAND_CONNECTIONS = [
     (0,1),(1,2),(2,3),(3,4),
     (0,5),(5,6),(6,7),(7,8),
     (5,9),(9,10),(10,11),(11,12),
@@ -24,27 +25,156 @@ CONNECTIONS = [
     (0,17)
 ]
 
-def ensure_model():
-    if not os.path.exists(MODEL_FILE):
-        print("Downloading hand tracking model...")
-        urllib.request.urlretrieve(MODEL_URL, MODEL_FILE)
-        print("Model downloaded.")
+def ensure_model(filename, url):
+    if not os.path.exists(filename):
+        print(f"Downloading {filename} ...")
+        urllib.request.urlretrieve(url, filename)
+        print(f"{filename} downloaded.")
+
+def screen_point(lm):
+    x = int((0.5 + (lm.x - 0.5) * SCALE) * W)
+    y = int(lm.y * H - OFFSET_Y)
+    return (max(0, min(W - 1, x)), max(0, min(H - 1, y)))
+
+def draw_glow_line(layer, p1, p2, color=(0, 255, 90), thickness=2):
+    cv2.line(layer, p1, p2, color, thickness, cv2.LINE_AA)
+
+def draw_wire_forearm(glow, core, elbow, wrist):
+    """Draw a tapered diamond wire mesh between elbow and wrist."""
+    ex, ey = elbow
+    wx, wy = wrist
+    dx, dy = wx - ex, wy - ey
+    length = math.hypot(dx, dy)
+    if length < 35:
+        return
+
+    # Perpendicular direction and tapered forearm width.
+    px, py = -dy / length, dx / length
+    half_start = max(13.0, min(48.0, length * 0.19))
+    half_end = max(9.0, min(34.0, length * 0.115))
+
+    def center(t):
+        return (ex + dx * t, ey + dy * t)
+
+    def width(t):
+        return half_start * (1.0 - t) + half_end * t
+
+    # Mesh boundary.
+    left = []
+    right = []
+    for i in range(25):
+        t = i / 24.0
+        cx, cy = center(t)
+        w = width(t)
+        left.append((int(cx + px * w), int(cy + py * w)))
+        right.append((int(cx - px * w), int(cy - py * w)))
+    polygon = np.array(left + right[::-1], dtype=np.int32)
+    mask = np.zeros((H, W), dtype=np.uint8)
+    cv2.fillPoly(mask, [polygon], 255)
+
+    mesh = np.zeros_like(glow)
+
+    # Longitudinal strands.
+    for strand in np.linspace(-1.0, 1.0, 13):
+        pts = []
+        for i in range(41):
+            t = i / 40.0
+            cx, cy = center(t)
+            w = width(t) * strand
+            # Slight alternating wave gives a woven-wire appearance.
+            wave = math.sin(t * math.pi * 8 + strand * 3.0) * 2.0
+            pts.append((int(cx + px * (w + wave)), int(cy + py * (w + wave))))
+        cv2.polylines(mesh, [np.array(pts, dtype=np.int32)], False, (0, 190, 70), 1, cv2.LINE_AA)
+
+    # Diagonal cross strands create a diamond net.
+    steps = max(8, int(length / 12))
+    for i in range(-2, steps + 3):
+        t0 = i / steps
+        p_a = []
+        p_b = []
+        for j in range(13):
+            s = j / 12.0
+            t = t0 + (s - 0.5) * 0.13
+            if 0.0 <= t <= 1.0:
+                cx, cy = center(t)
+                offset = (s * 2.0 - 1.0) * width(t)
+                p_a.append((int(cx + px * offset), int(cy + py * offset)))
+        for j in range(13):
+            s = j / 12.0
+            t = t0 + (0.5 - s) * 0.13
+            if 0.0 <= t <= 1.0:
+                cx, cy = center(t)
+                offset = (s * 2.0 - 1.0) * width(t)
+                p_b.append((int(cx + px * offset), int(cy + py * offset)))
+        if len(p_a) > 1:
+            cv2.polylines(mesh, [np.array(p_a, dtype=np.int32)], False, (0, 220, 95), 1, cv2.LINE_AA)
+        if len(p_b) > 1:
+            cv2.polylines(mesh, [np.array(p_b, dtype=np.int32)], False, (0, 220, 95), 1, cv2.LINE_AA)
+
+    mesh = cv2.bitwise_and(mesh, mesh, mask=mask)
+    glow[:] = cv2.addWeighted(glow, 1.0, mesh, 1.0, 0)
+    # Strong outer silhouette and wrist/elbow rings.
+    cv2.polylines(glow, [polygon], True, (0, 255, 100), 2, cv2.LINE_AA)
+    for t in (0.0, 0.18, 0.36, 0.54, 0.72, 0.90, 1.0):
+        cx, cy = center(t)
+        w = width(t)
+        a = (int(cx + px * w), int(cy + py * w))
+        b = (int(cx - px * w), int(cy - py * w))
+        draw_glow_line(glow, a, b, (0, 200, 80), 1)
+
+def draw_wire_hand(glow, core, points):
+    # Main finger and palm skeleton.
+    for a, b in HAND_CONNECTIONS:
+        draw_glow_line(glow, points[a], points[b], (0, 255, 90), 2)
+        draw_glow_line(core, points[a], points[b], (120, 255, 170), 1)
+
+    # Extra palm diagonals form a small triangular wire net.
+    palm = [0, 5, 9, 13, 17]
+    for i in range(len(palm)):
+        for j in range(i + 2, len(palm)):
+            a, b = palm[i], palm[j]
+            draw_glow_line(glow, points[a], points[b], (0, 180, 70), 1)
+
+    # Fine parallel strands along each finger segment.
+    for a, b in HAND_CONNECTIONS:
+        ax, ay = points[a]
+        bx, by = points[b]
+        dx, dy = bx - ax, by - ay
+        length = math.hypot(dx, dy)
+        if length < 5:
+            continue
+        px, py = -dy / length, dx / length
+        for offset in (-3, 3):
+            p1 = (int(ax + px * offset), int(ay + py * offset))
+            p2 = (int(bx + px * offset), int(by + py * offset))
+            draw_glow_line(glow, p1, p2, (0, 190, 80), 1)
+
+    for x, y in points:
+        cv2.circle(glow, (x, y), 4, (0, 255, 100), -1, cv2.LINE_AA)
+        cv2.circle(core, (x, y), 2, (170, 255, 190), -1, cv2.LINE_AA)
 
 def main():
-    ensure_model()
+    ensure_model(HAND_MODEL, HAND_MODEL_URL)
+    ensure_model(POSE_MODEL, POSE_MODEL_URL)
 
     BaseOptions = mp.tasks.BaseOptions
-    HandLandmarker = mp.tasks.vision.HandLandmarker
-    HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
     RunningMode = mp.tasks.vision.RunningMode
 
-    options = HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=MODEL_FILE),
+    hand_options = mp.tasks.vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=HAND_MODEL),
         running_mode=RunningMode.VIDEO,
         num_hands=1,
-        min_hand_detection_confidence=0.55,
-        min_hand_presence_confidence=0.55,
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
         min_tracking_confidence=0.5
+    )
+    pose_options = mp.tasks.vision.PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=POSE_MODEL),
+        running_mode=RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.45,
+        min_pose_presence_confidence=0.45,
+        min_tracking_confidence=0.45
     )
 
     camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
@@ -55,13 +185,13 @@ def main():
 
     cv2.namedWindow("HAND PROJECTOR", cv2.WINDOW_NORMAL)
     cv2.resizeWindow("HAND PROJECTOR", W, H)
-    print("Started. F = fullscreen, C = clear trail, ESC = exit")
-    print("Move your hand: the index fingertip will leave a neon trail.")
+    print("Wireframe hand + forearm projector started.")
+    print("Keep your hand and lower arm visible to the camera.")
+    print("F = fullscreen, ESC = exit")
 
-    trail = []
     start = time.monotonic()
-
-    with HandLandmarker.create_from_options(options) as landmarker:
+    with mp.tasks.vision.HandLandmarker.create_from_options(hand_options) as hand_tracker, \
+         mp.tasks.vision.PoseLandmarker.create_from_options(pose_options) as pose_tracker:
         while True:
             ok, frame = camera.read()
             if not ok:
@@ -73,74 +203,47 @@ def main():
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             timestamp_ms = int((now - start) * 1000)
-            result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-            output = np.zeros((H, W, 3), dtype=np.uint8)
+            hand_result = hand_tracker.detect_for_video(mp_image, timestamp_ms)
+            pose_result = pose_tracker.detect_for_video(mp_image, timestamp_ms)
 
-            if result.hand_landmarks:
-                hand = result.hand_landmarks[0]
-                points = []
-                for lm in hand:
-                    x = int((0.5 + (lm.x - 0.5) * SCALE) * W)
-                    y = int(lm.y * H - OFFSET_Y)
-                    points.append((max(0, min(W-1, x)), max(0, min(H-1, y))))
+            glow = np.zeros((H, W, 3), dtype=np.uint8)
+            core = np.zeros_like(glow)
 
-                # Always track landmark 8; do not depend on finger-pose detection.
-                tip_x, tip_y = points[8]
-                if not trail or trail[-1] is None:
-                    trail.append((tip_x, tip_y, now))
-                else:
-                    last_x, last_y, _ = trail[-1]
-                    if (tip_x - last_x) ** 2 + (tip_y - last_y) ** 2 >= 4:
-                        trail.append((tip_x, tip_y, now))
+            if hand_result.hand_landmarks:
+                hand = hand_result.hand_landmarks[0]
+                points = [screen_point(lm) for lm in hand]
+                wrist = points[0]
 
-                hand_glow = np.zeros_like(output)
-                for a, b in CONNECTIONS:
-                    cv2.line(hand_glow, points[a], points[b], (0, 255, 60), 13, cv2.LINE_AA)
-                hand_glow = cv2.GaussianBlur(hand_glow, (0, 0), 10)
-                output = cv2.addWeighted(output, 1.0, hand_glow, 0.9, 0)
+                # Select whichever pose wrist is closest to the detected hand.
+                if pose_result.pose_landmarks:
+                    pose = pose_result.pose_landmarks[0]
+                    candidates = [
+                        (pose[13], pose[15]),  # left elbow -> left wrist
+                        (pose[14], pose[16])   # right elbow -> right wrist
+                    ]
+                    best = None
+                    best_distance = float("inf")
+                    for elbow_lm, wrist_lm in candidates:
+                        if min(getattr(elbow_lm, "visibility", 1.0),
+                               getattr(wrist_lm, "visibility", 1.0)) < 0.25:
+                            continue
+                        elbow_pt = screen_point(elbow_lm)
+                        wrist_pt = screen_point(wrist_lm)
+                        distance = (wrist_pt[0] - wrist[0]) ** 2 + (wrist_pt[1] - wrist[1]) ** 2
+                        if distance < best_distance:
+                            best_distance = distance
+                            best = (elbow_pt, wrist_pt)
 
-                for a, b in CONNECTIONS:
-                    cv2.line(output, points[a], points[b], (0, 255, 60), 3, cv2.LINE_AA)
-                for x, y in points:
-                    cv2.circle(output, (x, y), 5, (120, 255, 150), -1, cv2.LINE_AA)
-            else:
-                # Break the line so it does not connect across missing-hand frames.
-                if trail and trail[-1] is not None:
-                    trail.append(None)
+                    if best is not None and best_distance < (W * 0.22) ** 2:
+                        draw_wire_forearm(glow, core, best[0], best[1])
 
-            trail = [p for p in trail if p is None or now - p[2] <= TRAIL_SECONDS]
-            if len(trail) > TRAIL_MAX_POINTS:
-                trail = trail[-TRAIL_MAX_POINTS:]
+                draw_wire_hand(glow, core, points)
 
-            trail_glow = np.zeros_like(output)
-            trail_core = np.zeros_like(output)
-            previous = None
-
-            for item in trail:
-                if item is None:
-                    previous = None
-                    continue
-
-                x, y, point_time = item
-                age = now - point_time
-                fade = max(0.0, 1.0 - age / TRAIL_SECONDS)
-
-                if previous is not None:
-                    px, py, _ = previous
-                    glow_color = (int(255 * fade), int(90 * fade), int(20 * fade))
-                    core_color = (int(255 * fade), int(230 * fade), int(180 * fade))
-                    cv2.line(trail_glow, (px, py), (x, y), glow_color, 22, cv2.LINE_AA)
-                    cv2.line(trail_core, (px, py), (x, y), core_color, 5, cv2.LINE_AA)
-
-                # A bright dot makes the fingertip visible even when it is still.
-                cv2.circle(trail_glow, (x, y), 12, (255, 100, 20), -1, cv2.LINE_AA)
-                cv2.circle(trail_core, (x, y), 4, (255, 255, 220), -1, cv2.LINE_AA)
-                previous = item
-
-            trail_glow = cv2.GaussianBlur(trail_glow, (0, 0), 12)
-            output = cv2.addWeighted(output, 1.0, trail_glow, 1.0, 0)
-            output = cv2.addWeighted(output, 1.0, trail_core, 1.0, 0)
+            # Soft neon halo with a crisp wireframe on top.
+            halo = cv2.GaussianBlur(glow, (0, 0), 9)
+            output = cv2.addWeighted(halo, 0.75, glow, 1.0, 0)
+            output = cv2.addWeighted(output, 1.0, core, 1.0, 0)
 
             cv2.imshow("HAND PROJECTOR", output)
             key = cv2.waitKey(1) & 0xFF
@@ -150,8 +253,6 @@ def main():
                 current = cv2.getWindowProperty("HAND PROJECTOR", cv2.WND_PROP_FULLSCREEN)
                 mode = cv2.WINDOW_NORMAL if current == cv2.WINDOW_FULLSCREEN else cv2.WINDOW_FULLSCREEN
                 cv2.setWindowProperty("HAND PROJECTOR", cv2.WND_PROP_FULLSCREEN, mode)
-            elif key in (ord("c"), ord("C")):
-                trail.clear()
 
     camera.release()
     cv2.destroyAllWindows()
